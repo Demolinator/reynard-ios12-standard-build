@@ -23,6 +23,11 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import hashlib, plistlib
+          project = Path("browser/Reynard.xcodeproj/project.pbxproj")
+          lines = project.read_text().splitlines(keepends=True)
+          filtered = [line for line in lines if line.strip() != "01PTRJIT2F70000000000001 /* Compile ptrace_jit helper */,"]
+          assert len(filtered) == len(lines)-1
+          project.write_text("".join(filtered))
           f = Path('browser/Reynard/main.swift')
           if hashlib.sha256(f.read_bytes()).hexdigest() != '3d302164d02dffe5b1cf9a28a10e47ce67cda247461845c4957ad74dcdb43f41':
               raise SystemExit("Unexpected upstream source")
@@ -154,3 +159,4 @@ jobs:
           path: dist/Reynard.ipa
           if-no-files-found: error
           retention-days: 1
+
