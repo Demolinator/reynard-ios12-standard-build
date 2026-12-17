@@ -1,0 +1,203 @@
+name: Reynard iOS 12 interpreter only
+on:
+  workflow_dispatch:
+concurrency: reynard-ios12
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Bemly/firefox-ios12
+          ref: ad4c82bac6e2bb9c214202a880a3b24133d2a750
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Apply the sandboxed startup and interpreter configuration
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, plistlib
+          project = Path("browser/Reynard.xcodeproj/project.pbxproj")
+          lines = project.read_text().splitlines(keepends=True)
+          filtered = [line for line in lines if line.strip() != "01PTRJIT2F70000000000001 /* Compile ptrace_jit helper */,"]
+          assert len(filtered) == len(lines)-1
+          project.write_text("".join(filtered))
+          f = Path('browser/Reynard/main.swift')
+          if hashlib.sha256(f.read_bytes()).hexdigest() != '3d302164d02dffe5b1cf9a28a10e47ce67cda247461845c4957ad74dcdb43f41':
+              raise SystemExit("Unexpected upstream source")
+          f.write_text("""//
+          //  main.swift
+          //  Reynard
+          //
+          //  Created by Minh Ton on 1/2/26.
+          //
+
+          import Foundation
+          import GeckoView
+          import UIKit
+          import Darwin
+
+          // Modified 2026-12-16 for a sandboxed iOS 12 development experiment.
+          // Keep the single-process legacy window. Use normal container directories.
+          // No startup JIT controller, private cellular authorization or sandbox extensions.
+          private var legacyRootWindow: UIWindow?
+          if #unavailable(iOS 13.0) {
+              NotificationCenter.default.addObserver(
+                  forName: UIApplication.didFinishLaunchingNotification,
+                  object: nil,
+                  queue: .main
+              ) { _ in
+                  let window = UIWindow(frame: UIScreen.main.bounds)
+                  window.rootViewController = BrowserViewController()
+                  window.makeKeyAndVisible()
+                  legacyRootWindow = window
+              }
+          }
+
+          LocalizationBundle.activate()
+
+          if #available(iOS 13.0, *) {
+              _ = NotificationCenter.default.addObserver(forName: Notification.Name("GeckoView.BuildMenu"), object: nil, queue: .main) { notification in
+                  guard let builder = notification.object as? UIMenuBuilder else { return }
+                  ApplicationMenuBuilder.build(with: builder)
+              }
+          }
+
+          GeckoRuntime.main(argc: CommandLine.argc, argv: CommandLine.unsafeArgv)
+          """,encoding="utf8")
+          for sub, name in [('Reynard','Reynard'),('Helper','Reynard-Helper')]:
+              path=Path('browser')/sub/'Entitlements'/(name+'.entitlements')
+              if not path.is_file(): raise FileNotFoundError(path)
+              path.write_bytes(plistlib.dumps({}))
+          build = Path('tools/development/build-gecko.sh')
+          before = build.read_text()
+          assert '--enable-lto' in before and '--enable-optimize' in before
+          before=before.replace('--enable-lto','--disable-lto').replace('--enable-optimize','--enable-optimize=-O1')
+          marker = 'echo "ac_add_options --disable-tests"'
+          assert before.count(marker)==1
+          build.write_text(before.replace(marker, marker+'\n    echo "ac_add_options --disable-jit"'))
+
+          root=Path('.')
+          b=root/'browser'
+          files=list(b.rglob('*.swift'))
+          def edit(path,a,z):
+           s=path.read_text(encoding='utf8')
+           assert s.count(a)==1
+           path.write_text(s.replace(a,z),encoding='utf8',newline='\n')
+          p=next(x for x in files if x.name=='SettingsViewController.swift' and 'hiddenSections.insert(.jit)' in x.read_text(encoding='utf8'))
+          s=p.read_text(encoding='utf8')
+          a=s.index('        var hiddenSections: Set<Section>')
+          z=s.index('        return Section.allCases.filter',a)
+          edit(p,s[a:z],'''        // No JIT and no in-app upgrade to incompatible upstream packages.
+                  let hiddenSections: Set<Section> = [.jit, .updates]
+          ''')
+          edit(b/'Reynard/AppDelegate.swift','        JITController.shared.startBackgroundAudioIfNeeded()\n','')
+          PY
+      - name: Select the preinstalled Xcode 26.6
+        run: |
+          test -d /Applications/Xcode_26.6.app/Contents/Developer
+          echo "DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer" >> "$GITHUB_ENV"
+
+      - name: iOS 12 compile check (Xcode swiftc + iPhoneOS SDK, no Gecko build)
+        run: ./tools/development/check-ios12.sh
+
+      - name: Install build dependencies
+        run: |
+          brew install python@3.12 lld cbindgen llvm
+          echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize submodules
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive support/idevice
+          git submodule update --init --depth 1 engine/firefox
+
+      - name: Update Gecko source
+        run: ./tools/development/update-gecko.sh
+
+      - name: Apply Gecko patches
+        run: |
+          ./tools/development/apply-patches.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          src=Path('engine/firefox/js/xpconnect/src/nsXPConnect.cpp')
+          s=src.read_text()
+          flag="const bool disableMainProcessJIT = false;"
+          assert s.count(flag)==1
+          src.write_text(s.replace(flag,"const bool disableMainProcessJIT = true;"))
+          PY
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Hash Rust toolchain for cache
+        id: rust_toolchain
+        run: echo "hash=$(rustc -Vv | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Gecko dependency cache (no-jemalloc)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.mozbuild
+          key: ios12-gecko-deps-nojemalloc-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}
+          restore-keys: |
+            ios12-gecko-deps-nojemalloc-${{ steps.rust_toolchain.outputs.hash }}-
+            ios12-gecko-deps-${{ steps.rust_toolchain.outputs.hash }}-
+
+      - name: Restore idevice build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            support/idevice/target
+            browser/Reynard/JIT/RPPairing/libidevice_ffi.a
+          key: ios12-idevice-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('support/idevice/Cargo.lock', 'support/idevice/Cargo.toml', 'tools/development/build-idevice.sh') }}
+          restore-keys: |
+            ios12-idevice-${{ steps.rust_toolchain.outputs.hash }}-
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Build Gecko (no jemalloc)
+        env:
+          CC: clang
+          CXX: clang++
+          LD: ld64.lld
+        run: ./tools/development/build-gecko.sh --disable-jemalloc --use-sccache --auto-clobber
+
+      - name: Build idevice support library
+        run: ./tools/development/build-idevice.sh
+
+      - name: Archive and package without developer credentials
+        run: |
+          ./tools/release/build-app.sh --no-signing
+          ./tools/release/create-ipa.sh
+          if unzip -Z1 dist/Reynard.ipa | grep -Fx 'Payload/Reynard.app/Frameworks/GeckoView.framework/Frameworks/nsinstall'; then
+            zip -d dist/Reynard.ipa 'Payload/Reynard.app/Frameworks/GeckoView.framework/Frameworks/nsinstall'
+          fi
+          unzip -tq dist/Reynard.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('dist/Reynard.ipa') as ipa:
+              info=plistlib.loads(ipa.read('Payload/Reynard.app/Info.plist'))
+              print(info['MinimumOSVersion'])
+              assert tuple(map(int,info['MinimumOSVersion'].split('.'))) <= (12,5,8)
+              assert not any(n.endswith('ptrace_jit') for n in ipa.namelist())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reynard-unsigned-experimental
+          path: dist/Reynard.ipa
+          if-no-files-found: error
+          retention-days: 5
