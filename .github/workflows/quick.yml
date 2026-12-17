@@ -1,0 +1,156 @@
+name: Reynard iOS 12 with pinned upstream engine
+on:
+  workflow_dispatch:
+concurrency: reynard-quick
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Bemly/firefox-ios12
+          ref: 3b7867f6343c9176fbb7fb809621200b356819a5
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Apply the sandboxed startup without privileged helpers
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, plistlib
+          f = Path('browser/Reynard/main.swift')
+          if hashlib.sha256(f.read_bytes()).hexdigest() != '3d302164d02dffe5b1cf9a28a10e47ce67cda247461845c4957ad74dcdb43f41':
+              raise SystemExit("Unexpected upstream source")
+          f.write_text("""//
+          //  main.swift
+          //  Reynard
+          //
+          //  Created by Minh Ton on 1/2/26.
+          //
+
+          import Foundation
+          import GeckoView
+          import UIKit
+          import Darwin
+
+          // Modified 2026-12-16 for a sandboxed iOS 12 development experiment.
+          // Keep the single-process legacy window. Use normal container directories.
+          // No startup JIT controller, private cellular authorization or sandbox extensions.
+          private var legacyRootWindow: UIWindow?
+          if #unavailable(iOS 13.0) {
+              NotificationCenter.default.addObserver(
+                  forName: UIApplication.didFinishLaunchingNotification,
+                  object: nil,
+                  queue: .main
+              ) { _ in
+                  let window = UIWindow(frame: UIScreen.main.bounds)
+                  window.rootViewController = BrowserViewController()
+                  window.makeKeyAndVisible()
+                  legacyRootWindow = window
+              }
+          }
+
+          LocalizationBundle.activate()
+
+          if #available(iOS 13.0, *) {
+              _ = NotificationCenter.default.addObserver(forName: Notification.Name("GeckoView.BuildMenu"), object: nil, queue: .main) { notification in
+                  guard let builder = notification.object as? UIMenuBuilder else { return }
+                  ApplicationMenuBuilder.build(with: builder)
+              }
+          }
+
+          GeckoRuntime.main(argc: CommandLine.argc, argv: CommandLine.unsafeArgv)
+          """,encoding="utf8")
+          for sub, name in [('Reynard','Reynard'),('Helper','Reynard-Helper')]:
+              path=Path('browser')/sub/'Entitlements'/(name+'.entitlements')
+              if not path.is_file(): raise FileNotFoundError(path)
+              path.write_bytes(plistlib.dumps({}))
+          root=Path('.')
+          b=root/'browser'
+          files=list(b.rglob('*.swift'))
+          def edit(path,a,z):
+           s=path.read_text(encoding='utf8')
+           assert s.count(a)==1
+           path.write_text(s.replace(a,z),encoding='utf8',newline='\n')
+          p=next(x for x in files if x.name=='SettingsViewController.swift' and 'hiddenSections.insert(.jit)' in x.read_text(encoding='utf8'))
+          s=p.read_text(encoding='utf8')
+          a=s.index('        var hiddenSections: Set<Section>')
+          z=s.index('        return Section.allCases.filter',a)
+          edit(p,s[a:z],'''        // No JIT and no in-app upgrade to incompatible upstream packages.
+                  let hiddenSections: Set<Section> = [.jit, .updates]
+          ''')
+          edit(b/'Reynard/AppDelegate.swift','        JITController.shared.startBackgroundAudioIfNeeded()\n','')
+          PY
+      - name: Select the preinstalled Xcode 26.6
+        run: |
+          test -d /Applications/Xcode_26.6.app/Contents/Developer
+          echo "DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer" >> "$GITHUB_ENV"
+
+      - name: iOS 12 compile check (Xcode swiftc + iPhoneOS SDK, no Gecko build)
+        run: ./tools/development/check-ios12.sh
+
+      - name: Verify and extract Gecko libraries and resources only
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/Bemly/firefox-ios12/releases/download/0.15.0-ios12/Reynard-Jailbroken-nojemalloc.ipa -o "$RUNNER_TEMP/source.zip"
+          echo "5256b8901a75f2d3fef52f270dda261b3004edef5b393a6a290dd503291d6df4  $RUNNER_TEMP/source.zip" | shasum -a 256 -c -
+          dist=engine/firefox/obj-aarch64-apple-ios/dist
+          mkdir -p "$dist/bin"
+          cp -R "$HOME/.cache/reynard-ios12-check/dist/include" "$dist/"
+          echo '#define MOZILLA_VERSION "156.0.1"' > "$dist/include/mozilla-config.h"
+          python3 - <<'PY'
+          import os,zipfile,shutil
+          from pathlib import Path
+          dest=Path("engine/firefox/obj-aarch64-apple-ios/dist/bin").resolve()
+          prefix="Payload/Reynard.app/Frameworks/"
+          resources="GeckoView.framework/Frameworks/"
+          with zipfile.ZipFile(Path(os.environ["RUNNER_TEMP"])/"source.zip") as z:
+              for i in z.infolist():
+                  if not i.filename.startswith(prefix) or i.is_dir():continue
+                  name=i.filename[len(prefix):]
+                  if name.startswith(resources):
+                      name=name[len(resources):]
+                  elif "/" in name or not (name=="XUL" or name.endswith(".dylib") and not name.startswith("libswift")):
+                      continue
+                  p=(dest/name).resolve()
+                  assert dest in p.parents and 'ptrace' not in name and not name.endswith('.appex')
+                  p.parent.mkdir(parents=True,exist_ok=True)
+                  with z.open(i) as src,p.open('wb') as f:shutil.copyfileobj(src,f)
+                  if name=="XUL" or name.endswith('.dylib'):p.chmod(0o755)
+          assert (dest/'XUL').is_file() and (dest/'default-theme').is_dir()
+          script=Path('browser/Scripts/AddGecko.sh')
+          s=script.read_text()
+          script.write_text(s[:s.index('# default theme missing')]+s[s.index('# sign the GeckoView.framework'):])
+          PY
+          ls -lh "$dist/bin/XUL"
+          lipo "$dist/bin/XUL" -verify_arch arm64
+          otool -L "$dist/bin/XUL"
+      - name: Build app support library
+        run: |
+          git submodule update --init --recursive support/idevice
+          rustup target add aarch64-apple-ios
+          ./tools/development/build-idevice.sh
+      - name: Archive and package without developer credentials
+        run: |
+          ./tools/release/build-app.sh --no-signing
+          ./tools/release/create-ipa.sh
+          unzip -tq dist/Reynard.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile('dist/Reynard.ipa') as ipa:
+              info=plistlib.loads(ipa.read('Payload/Reynard.app/Info.plist'))
+              print(info['MinimumOSVersion'])
+              assert tuple(map(int,info['MinimumOSVersion'].split('.'))) <= (12,5,8)
+              assert not any(n.endswith('ptrace_jit') for n in ipa.namelist())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reynard-unsigned-experimental
+          path: dist/Reynard.ipa
+          if-no-files-found: error
+          retention-days: 1
